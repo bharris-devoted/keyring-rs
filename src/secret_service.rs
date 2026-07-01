@@ -44,14 +44,13 @@ versions of this crate, that may already
 have created items that match the entry, and thus reduces the chance
 of ambiguity in later searches.
 
-## Tokio runtime caution
+## Tokio runtime behavior
 
-If you are using the `async-secret-service` with this crate,
-and specifying `tokio` as your runtime, be careful:
-if you make keyring calls on the main thread, you will likely deadlock (see\
+When using the `async-secret-service` backend, keyring operations are run
+on a scoped worker thread to avoid deadlocks observed when making
+blocking secret-service calls from a tokio runtime thread (see
 [this issue on GitHub](https://github.com/hwchen/keyring-rs/issues/132)
-for details).  You need to spawn a separate thread on which
-you make your keyring calls to avoid this.
+for context).
 
 ## Headless usage
 
@@ -100,6 +99,23 @@ use secret_service::{
 use super::credential::{Credential, CredentialApi, CredentialBuilder, CredentialBuilderApi};
 use super::error::{decode_password, Error as ErrorCode, Result};
 
+#[cfg(feature = "async-secret-service")]
+fn run_secret_service_op<T, F>(f: F) -> Result<T>
+where
+    T: Send,
+    F: FnOnce() -> Result<T> + Send,
+{
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(f);
+        handle.join().map_err(|_| {
+            ErrorCode::PlatformFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "secret-service worker thread panicked",
+            )))
+        })?
+    })
+}
+
 /// The representation of an item in the secret-service.
 ///
 /// This structure has two roles. On the one hand, it captures all the
@@ -137,6 +153,96 @@ impl CredentialApi for SsCredential {
     /// When creating, the item is put into a collection named by the credential's `target`
     /// attribute.  
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.set_secret_impl(secret));
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.set_secret_impl(secret)
+    }
+
+    /// Gets the password on a unique matching item, if it exists.
+    ///
+    /// If there are no
+    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
+    /// If there are multiple matches,
+    /// returns an [Ambiguous](ErrorCode::Ambiguous)
+    /// error with a credential for each matching item.
+    fn get_password(&self) -> Result<String> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.get_password_impl());
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.get_password_impl()
+    }
+
+    /// Gets the secret on a unique matching item, if it exists.
+    ///
+    /// If there are no
+    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
+    /// If there are multiple matches,
+    /// returns an [Ambiguous](ErrorCode::Ambiguous)
+    /// error with a credential for each matching item.
+    fn get_secret(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.get_secret_impl());
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.get_secret_impl()
+    }
+
+    /// Get attributes on a unique matching item, if it exists
+    fn get_attributes(&self) -> Result<HashMap<String, String>> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.get_attributes_impl());
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.get_attributes_impl()
+    }
+
+    /// Update attributes on a unique matching item, if it exists
+    fn update_attributes(&self, attributes: &HashMap<&str, &str>) -> Result<()> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.update_attributes_impl(attributes));
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.update_attributes_impl(attributes)
+    }
+
+    /// Deletes the unique matching item, if it exists.
+    ///
+    /// If there are no
+    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
+    /// If there are multiple matches,
+    /// returns an [Ambiguous](ErrorCode::Ambiguous)
+    /// error with a credential for each matching item.
+    fn delete_credential(&self) -> Result<()> {
+        #[cfg(feature = "async-secret-service")]
+        {
+            return run_secret_service_op(|| self.delete_credential_impl());
+        }
+        #[cfg(not(feature = "async-secret-service"))]
+        self.delete_credential_impl()
+    }
+
+    /// Return the underlying credential object with an `Any` type so that it can
+    /// be downgraded to an [SsCredential] for platform-specific processing.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Expose the concrete debug formatter for use via the [Credential] trait
+    fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl SsCredential {
+    fn set_secret_impl(&self, secret: &[u8]) -> Result<()> {
         #[cfg(any(feature = "crypto-rust", feature = "crypto-openssl"))]
         let session_type = EncryptionType::Dh;
         #[cfg(not(any(feature = "crypto-rust", feature = "crypto-openssl")))]
@@ -166,66 +272,30 @@ impl CredentialApi for SsCredential {
         Ok(())
     }
 
-    /// Gets the password on a unique matching item, if it exists.
-    ///
-    /// If there are no
-    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
-    /// If there are multiple matches,
-    /// returns an [Ambiguous](ErrorCode::Ambiguous)
-    /// error with a credential for each matching item.
-    fn get_password(&self) -> Result<String> {
+    fn get_password_impl(&self) -> Result<String> {
         Ok(self.map_matching_items(get_item_password, true)?.remove(0))
     }
 
-    /// Gets the secret on a unique matching item, if it exists.
-    ///
-    /// If there are no
-    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
-    /// If there are multiple matches,
-    /// returns an [Ambiguous](ErrorCode::Ambiguous)
-    /// error with a credential for each matching item.
-    fn get_secret(&self) -> Result<Vec<u8>> {
+    fn get_secret_impl(&self) -> Result<Vec<u8>> {
         Ok(self.map_matching_items(get_item_secret, true)?.remove(0))
     }
 
-    /// Get attributes on a unique matching item, if it exists
-    fn get_attributes(&self) -> Result<HashMap<String, String>> {
+    fn get_attributes_impl(&self) -> Result<HashMap<String, String>> {
         let attributes: Vec<HashMap<String, String>> =
             self.map_matching_items(get_item_attributes, true)?;
         Ok(attributes.into_iter().next().unwrap())
     }
 
-    /// Update attributes on a unique matching item, if it exists
-    fn update_attributes(&self, attributes: &HashMap<&str, &str>) -> Result<()> {
+    fn update_attributes_impl(&self, attributes: &HashMap<&str, &str>) -> Result<()> {
         self.map_matching_items(|i| update_item_attributes(i, attributes), true)?;
         Ok(())
     }
 
-    /// Deletes the unique matching item, if it exists.
-    ///
-    /// If there are no
-    /// matching items, returns a [NoEntry](ErrorCode::NoEntry) error.
-    /// If there are multiple matches,
-    /// returns an [Ambiguous](ErrorCode::Ambiguous)
-    /// error with a credential for each matching item.
-    fn delete_credential(&self) -> Result<()> {
+    fn delete_credential_impl(&self) -> Result<()> {
         self.map_matching_items(delete_item, true)?;
         Ok(())
     }
 
-    /// Return the underlying credential object with an `Any` type so that it can
-    /// be downgraded to an [SsCredential] for platform-specific processing.
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    /// Expose the concrete debug formatter for use via the [Credential] trait
-    fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
-    }
-}
-
-impl SsCredential {
     /// Create a credential for the given target, service, and user.
     ///
     /// The target defaults to `default` (the default secret-service collection).
